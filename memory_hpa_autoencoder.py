@@ -55,6 +55,11 @@ TARGET_BER  = [1e-2, 3e-3, 1e-3]       # SNR penalty를 계산할 목표 BER (Ri
 TARGET_BER_AWGN = [1e-3, 1e-4, 1e-5]   # AWGN SNR penalty 목표 BER (AWGN은 BER 곡선이 가팔라 더 낮은 BER에서 비교)
 EVAL_REPEAT = True         # True: dvae_curriculum.EXP_SEEDS_EVAL의 반복 학습들을 평가해 평균·표준편차·95% 신뢰구간 출력
 REPEAT_BER  = True         # True: 반복 학습마다 Rician penalty도 계산 (전체 평가 신호, seed당 수 분)
+# 요약 모드 (run_experiments.py에서 os.environ['EVAL_SUMMARY'] = '1'): 반복 학습의 노이즈 없는 EVM·이득만 계산한다.
+#   EVM-SNR, BER, 결과 .mat, AM/AM 저장, 학습 곡선은 건너뛰고 결과를 repeat_evm_<조건>.csv로 저장한다.
+EVAL_SUMMARY = os.environ.get('EVAL_SUMMARY') == '1'
+if EVAL_SUMMARY:
+    EVAL_REPEAT, REPEAT_BER, EVAL_CURVE, SAVE_AMPM = True, False, False, False
 
 Fs, Fd   = 4, 1
 N        = 64
@@ -313,7 +318,21 @@ nets, ckpts, signals = {}, {}, {
 dpd_out = {}
 for mt in MODELS:
     nets[mt] = build_model(mt)
-    ckpts[mt] = list_checkpoints(MODEL_DIR, _mod.ckpt_prefix(mt) + LOSS_TAG)
+    # 현재 EXP_SEED의 체크포인트가 없으면 EXP_SEEDS_EVAL에서 처음 찾은 seed를 쓴다 (예: seed 1~5만 학습한 조건)
+    ckpts[mt], _seed_saved = None, _mod.EXP_SEED
+    for _sd in [_mod.EXP_SEED] + [v for v in _mod.EXP_SEEDS_EVAL if v != _mod.EXP_SEED]:
+        _mod.EXP_SEED = _sd
+        try:
+            ckpts[mt] = list_checkpoints(MODEL_DIR, _mod.ckpt_prefix(mt) + LOSS_TAG)
+        except FileNotFoundError:
+            ckpts[mt] = None
+        if ckpts[mt]:
+            break
+    _mod.EXP_SEED = _seed_saved
+    if not ckpts[mt]:
+        raise FileNotFoundError(f"[{mt}] 체크포인트 없음: {_mod.ckpt_prefix(mt)}{LOSS_TAG} (seed {_mod.EXP_SEEDS_EVAL})")
+    if _sd != _seed_saved:
+        print(f"[{mt}] seed {_seed_saved} 체크포인트가 없어 seed {_sd}로 본 평가")
     last_ep, w_path = list(ckpts[mt].items())[-1]
     nets[mt][0].load_weights(w_path)
     print(f"[{mt}] 가중치 로드: {os.path.basename(w_path)} (전체 epoch {last_ep})")
@@ -330,68 +349,69 @@ for k, s_ in signals.items():
     print(f"  {k:11s}: EVM {evm_nf[k]:.4f} %, 이득 |g| = {abs(gains[k]):.4f}, 위상 {np.degrees(np.angle(gains[k])):+.2f} deg")
 
 
-# ============================================================
-# 3. AWGN EVM vs Eb/N0 (노이즈 전력은 방식마다 자기 신호 전력 기준)
-# ============================================================
-rng = np.random.default_rng(12345)
-evm_awgn = {k: np.zeros(len(SNR)) for k in signals}
-for m, snr in enumerate(SNR):
-    w = rng.standard_normal(IQ_out_r.shape) + 1j * rng.standard_normal(IQ_out_r.shape)   # 공통 노이즈
-    for k, s_ in signals.items():
-        evm_awgn[k][m] = evm_pct(ofdm_demod(s_ + noise_sigma(s_, snr) * w, N, Fs, Fd), tx_sym)
-    del w
+if not EVAL_SUMMARY:   # 요약 모드에서는 3~5절(EVM-SNR, BER, 결과 저장)을 건너뜀
+    # ============================================================
+    # 3. AWGN EVM vs Eb/N0 (노이즈 전력은 방식마다 자기 신호 전력 기준)
+    # ============================================================
+    rng = np.random.default_rng(12345)
+    evm_awgn = {k: np.zeros(len(SNR)) for k in signals}
+    for m, snr in enumerate(SNR):
+        w = rng.standard_normal(IQ_out_r.shape) + 1j * rng.standard_normal(IQ_out_r.shape)   # 공통 노이즈
+        for k, s_ in signals.items():
+            evm_awgn[k][m] = evm_pct(ofdm_demod(s_ + noise_sigma(s_, snr) * w, N, Fs, Fd), tx_sym)
+        del w
 
 
-# ============================================================
-# 4. BER (Rayleigh K = 0, Rician K = 4, 완전 CSI)
-# ============================================================
-ber = ber_curves(signals, tx_sym, SNR, gains, seed=54321)
-ber['awgn'] = ber_awgn(signals, tx_sym, SNR, gains, seed=24680)   # AWGN BER 추가
+    # ============================================================
+    # 4. BER (Rayleigh K = 0, Rician K = 4, 완전 CSI)
+    # ============================================================
+    ber = ber_curves(signals, tx_sym, SNR, gains, seed=54321)
+    ber['awgn'] = ber_awgn(signals, tx_sym, SNR, gains, seed=24680)   # AWGN BER 추가
 
 
-# ============================================================
-# 5. 결과 출력과 저장
-# ============================================================
-fmt = lambda a, p=6: '[' + ', '.join(f'{v:.{p}g}' for v in a) + ']'
-print("\n" + "=" * 70 + f"\n결과 ({EXP_TAG}, IBO = {back_off} dB, 이득 보정 BER = {GAIN_CORRECT_BER})\n" + "=" * 70)
-print(f"Eb/N0 = {[int(v) for v in SNR]}")
-print("노이즈 없는 대역 내 EVM: " + ", ".join(f"{k} {v:.4f} %" for k, v in evm_nf.items() if k != 'ideal'))
-for k in signals:
-    print(f"evm_{k} = {fmt(evm_awgn[k], 5)};")
-for ch in ber:
+    # ============================================================
+    # 5. 결과 출력과 저장
+    # ============================================================
+    fmt = lambda a, p=6: '[' + ', '.join(f'{v:.{p}g}' for v in a) + ']'
+    print("\n" + "=" * 70 + f"\n결과 ({EXP_TAG}, IBO = {back_off} dB, 이득 보정 BER = {GAIN_CORRECT_BER})\n" + "=" * 70)
+    print(f"Eb/N0 = {[int(v) for v in SNR]}")
+    print("노이즈 없는 대역 내 EVM: " + ", ".join(f"{k} {v:.4f} %" for k, v in evm_nf.items() if k != 'ideal'))
     for k in signals:
-        print(f"ber_{ch}_{k} = {fmt(ber[ch][k])};")
-
-print("\nRician (K = 4) SNR penalty [dB] (이상적 선형 시스템 대비, nan = 범위 밖)")
-print("  목표 BER   " + "  ".join(f"{k:>11s}" for k in signals if k != 'ideal'))
-for t in TARGET_BER:
-    ref = required_snr(ber['rician']['ideal'], SNR, t)
-    row = [required_snr(ber['rician'][k], SNR, t) - ref for k in signals if k != 'ideal']
-    print(f"  {t:8.0e}  " + "  ".join(f"{v:11.2f}" for v in row))
-
-print("\nAWGN SNR penalty [dB] (이상적 선형 시스템 대비, nan = 범위 밖)")
-print("  목표 BER   " + "  ".join(f"{k:>11s}" for k in signals if k != 'ideal'))
-for t in TARGET_BER_AWGN:
-    ref = required_snr(ber['awgn']['ideal'], SNR, t)
-    row = [required_snr(ber['awgn'][k], SNR, t) - ref for k in signals if k != 'ideal']
-    print(f"  {t:8.0e}  " + "  ".join(f"{v:11.2f}" for v in row))
-
-out = {'EbN0': SNR.astype(float), 'gain_correct_ber': float(GAIN_CORRECT_BER)}
-for k in signals:
-    out[f'evm_nf_{k}'] = evm_nf[k]
-    out[f'evm_awgn_{k}'] = evm_awgn[k]
+        print(f"evm_{k} = {fmt(evm_awgn[k], 5)};")
     for ch in ber:
-        out[f'ber_{ch}_{k}'] = ber[ch][k]
-res_path = os.path.join(MODEL_DIR, f'results_{EXP_TAG}{LOSS_TAG}.mat')
-savemat(res_path, out)
-print(f"\n결과 저장: {res_path}")
+        for k in signals:
+            print(f"ber_{ch}_{k} = {fmt(ber[ch][k])};")
 
-if SAVE_AMPM:                                                 # am_pm_plot.m 용 (앞부분 100만 샘플)
-    n = min(1_000_000, IQ_out_r.size)
-    for mt in MODELS:
-        ampm_path = os.path.join(MODEL_DIR, {'vtae': 'dpd_vtae', 'transformer': 'dpd_trans', 'transformer_conv': 'dpd_trans_conv'}[mt] + f'_{EXP_TAG}{LOSS_TAG}.mat')
-        savemat(ampm_path, {'x_ref': IQ_out_r[:n].reshape(-1), 'z': dpd_out[mt][:n].reshape(-1)})
-        print(f"AM/AM 그림용 저장: {ampm_path}")
+    print("\nRician (K = 4) SNR penalty [dB] (이상적 선형 시스템 대비, nan = 범위 밖)")
+    print("  목표 BER   " + "  ".join(f"{k:>11s}" for k in signals if k != 'ideal'))
+    for t in TARGET_BER:
+        ref = required_snr(ber['rician']['ideal'], SNR, t)
+        row = [required_snr(ber['rician'][k], SNR, t) - ref for k in signals if k != 'ideal']
+        print(f"  {t:8.0e}  " + "  ".join(f"{v:11.2f}" for v in row))
+
+    print("\nAWGN SNR penalty [dB] (이상적 선형 시스템 대비, nan = 범위 밖)")
+    print("  목표 BER   " + "  ".join(f"{k:>11s}" for k in signals if k != 'ideal'))
+    for t in TARGET_BER_AWGN:
+        ref = required_snr(ber['awgn']['ideal'], SNR, t)
+        row = [required_snr(ber['awgn'][k], SNR, t) - ref for k in signals if k != 'ideal']
+        print(f"  {t:8.0e}  " + "  ".join(f"{v:11.2f}" for v in row))
+
+    out = {'EbN0': SNR.astype(float), 'gain_correct_ber': float(GAIN_CORRECT_BER)}
+    for k in signals:
+        out[f'evm_nf_{k}'] = evm_nf[k]
+        out[f'evm_awgn_{k}'] = evm_awgn[k]
+        for ch in ber:
+            out[f'ber_{ch}_{k}'] = ber[ch][k]
+    res_path = os.path.join(MODEL_DIR, f'results_{EXP_TAG}{LOSS_TAG}.mat')
+    savemat(res_path, out)
+    print(f"\n결과 저장: {res_path}")
+
+    if SAVE_AMPM:                                                 # am_pm_plot.m 용 (앞부분 100만 샘플)
+        n = min(1_000_000, IQ_out_r.size)
+        for mt in MODELS:
+            ampm_path = os.path.join(MODEL_DIR, {'vtae': 'dpd_vtae', 'transformer': 'dpd_trans', 'transformer_conv': 'dpd_trans_conv'}[mt] + f'_{EXP_TAG}{LOSS_TAG}.mat')
+            savemat(ampm_path, {'x_ref': IQ_out_r[:n].reshape(-1), 'z': dpd_out[mt][:n].reshape(-1)})
+            print(f"AM/AM 그림용 저장: {ampm_path}")
 
 
 # ============================================================
@@ -448,8 +468,9 @@ if EVAL_REPEAT:
     import pandas as pd
     seeds = list(_mod.EXP_SEEDS_EVAL)
     seed_saved = _mod.EXP_SEED
-    ideal_req = {t: required_snr(ber['rician']['ideal'], SNR, t) for t in TARGET_BER}
-    ideal_req_awgn = {t: required_snr(ber['awgn']['ideal'], SNR, t) for t in TARGET_BER_AWGN}
+    if REPEAT_BER:                                           # 요약 모드에서는 BER을 계산하지 않음
+        ideal_req = {t: required_snr(ber['rician']['ideal'], SNR, t) for t in TARGET_BER}
+        ideal_req_awgn = {t: required_snr(ber['awgn']['ideal'], SNR, t) for t in TARGET_BER_AWGN}
     rep_rows = []
     print("\n반복 학습 평가 (seed: " + ", ".join(str(x) for x in seeds) + ")")
     for mt in MODELS:
@@ -507,6 +528,6 @@ if EVAL_REPEAT:
                     t_, p_ = stats.ttest_ind(a_, b_, equal_var=False)
                     print(f"  EVM 차이 vtae - {other}: {a_.mean() - b_.mean():+.4f} %p "
                           f"({100 * (a_.mean() / b_.mean() - 1):+.1f} %), Welch t = {t_:.2f}, p = {p_:.2g}")
-        rep_path = os.path.join(MODEL_DIR, f'repeat_{_mod.base_tag()}{LOSS_TAG}.csv')
+        rep_path = os.path.join(MODEL_DIR, f"repeat_{'evm_' if EVAL_SUMMARY else ''}{_mod.base_tag()}{LOSS_TAG}.csv")
         df_rep.to_csv(rep_path, index=False)
         print(f"반복 학습 결과 저장: {rep_path}")

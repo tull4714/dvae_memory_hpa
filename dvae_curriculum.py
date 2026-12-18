@@ -59,6 +59,16 @@ EXP_STAGES_CURRICULUM = {    # 단계: (memory depth Q, epoch 수, 초기 학습
     2: (2, 20, 2.5e-4),
 }
 EXP_STAGES_NOCURRICULUM = {0: (2, 100, 1e-3)}   # 논문 조건: Q = 2, 100 epoch, 학습률 1e-3
+
+# 환경변수로 실험 조건 바꾸기 (run_experiments.py가 사용). 지정하지 않으면 위의 값을 그대로 쓴다.
+#   EXP_BATCH_SIZE='128', EXP_DATA_FRACTION='0.05', EXP_EPOCHS='50'
+#   (배치와 데이터 비율은 체크포인트 이름에 들어가므로 조건끼리 섞이지 않는다. epoch 수는 이름에 들어가지 않는다)
+if os.environ.get('EXP_BATCH_SIZE'):
+    EXP_BATCH_SIZE = int(os.environ['EXP_BATCH_SIZE'])
+if os.environ.get('EXP_DATA_FRACTION'):
+    EXP_DATA_FRACTION = float(os.environ['EXP_DATA_FRACTION'])
+if os.environ.get('EXP_EPOCHS'):
+    EXP_STAGES_NOCURRICULUM = {0: (2, int(os.environ['EXP_EPOCHS']), 1e-3)}
 EXP_SAVE_INTERVAL = 10       # 체크포인트 저장 간격 (단계 안의 epoch 기준)
 
 def exp_stages():
@@ -75,14 +85,24 @@ EXP_SEED = None
 if os.environ.get('EXP_SEED'):
     EXP_SEED = int(os.environ['EXP_SEED'])
 EXP_SEEDS_EVAL = [None, 2, 3, 4, 5]   # 평가 파일에서 평균·표준편차를 낼 seed 목록 (None = 기존 학습)
+if os.environ.get('EXP_SEEDS_EVAL'):  # 예: 'none,1,2,3,4,5' (체크포인트가 없는 seed는 평가에서 건너뜀)
+    EXP_SEEDS_EVAL = [None if v.strip().lower() == 'none' else int(v) for v in os.environ['EXP_SEEDS_EVAL'].split(',')]
 
 def seed_suffix():
     return '' if EXP_SEED is None else f'_s{EXP_SEED}'
 
-def base_tag():
-    """seed를 뺀 실험 이름 (같은 조건의 반복 학습들이 공유)"""
+def core_tag():
+    """PA·배치·데이터 비율·커리큘럼 (목표 이득과 seed 제외)"""
     return (f"pa{PA_ORDER}_ibo{PA_IBO_DB:g}_b{EXP_BATCH_SIZE}_f{EXP_DATA_FRACTION:g}_"
             f"{'cur' if EXP_USE_CURRICULUM else 'nocur'}")
+
+def g_suffix():
+    """목표 이득이 기본값(G_TARGET_BY_ORDER)과 다를 때만 _g0.98처럼 붙인다 → 기본값 학습은 기존 이름 그대로"""
+    return '' if abs(G_FIX - G_TARGET_BY_ORDER[PA_ORDER]) < 1e-9 else f"_g{G_FIX:g}"
+
+def base_tag():
+    """seed를 뺀 실험 이름 (같은 조건의 반복 학습들이 공유)"""
+    return core_tag() + g_suffix()
 
 def exp_tag():
     return base_tag() + seed_suffix()
@@ -99,9 +119,10 @@ EXP_CONV_ILA_ITERS  = 4          # ILA 반복 횟수 (전체 epoch를 나눠 씀
 def ckpt_prefix(model_type):
     """체크포인트 파일 접두어 — 설정이 다르면 이름이 달라져 서로 섞이지 않는다"""
     base = {'vtae': 'vtae', 'transformer': 'transformer', 'transformer_conv': 'transformer_conv'}[model_type]
-    tag = base_tag()
+    tag = core_tag()
     if model_type == 'transformer_conv':          # 커리큘럼을 쓰지 않으므로 학습 방식·입력으로 구분
         tag = tag.rsplit('_', 1)[0] + f"_{EXP_CONV_TRAIN_MODE}_{EXP_CONV_INPUT}"
+    tag += g_suffix()                             # 목표 이득 (기본값이면 빈 문자열)
     return base + '_' + tag + seed_suffix()           # seed는 맨 끝 (_s2 ...)
 
 def total_epochs():
@@ -156,6 +177,8 @@ PA_C_VALS = {5: DING_C_VALS, 7: PA7_C_VALS, 9: PA9_C_VALS}[PA_ORDER]
 # 소신호 이득 1로 정규화 (모든 계수를 c10으로 나눔)
 ALL_C_VALS = {k: v / PA_C_VALS[(0, 0)] for k, v in PA_C_VALS.items()}
 G_FIX = G_TARGET_BY_ORDER[PA_ORDER]
+if os.environ.get('EXP_G_TARGET'):    # 목표 이득을 바꿔 학습 (출력 이득 대 EVM 비교용, run_experiments.py 실험 3)
+    G_FIX = float(os.environ['EXP_G_TARGET'])
 
 def _saturation_amplitude(c_vals):
     """포화 입력 진폭: 메모리 없는 AM/AM |F0(a)|이 처음 최대가 되는 점,
