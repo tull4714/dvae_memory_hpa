@@ -22,6 +22,9 @@ W = 3.45; H = 2.5; FS = 8; gridc = [0.85 0.85 0.83];
 
 T = readtable(CSV);
 T = T(T.batch == BATCH, :);
+if ismember('pa_model', T.Properties.VariableNames)   % 메모리 다항식 PA 결과만 (Wiener–Hammerstein 'wh' 제외)
+    T = T(strcmp(T.pa_model, 'mp'), :);
+end
 
 for fr = FRACTIONS
     R0 = T(abs(T.fraction - fr) < 1e-9, :);

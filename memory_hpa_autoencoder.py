@@ -1,6 +1,13 @@
 """
 DPD 평가: EVM(노이즈 없음, AWGN), BER(AWGN, Rayleigh, Rician), SNR penalty — VT-AE와 Transformer 동시 평가
 
+[평가 지표·ablation·PA 모델 추가]
+- 노이즈 없는 평가와 반복 학습 결과에 ACPR(인접 채널, 나쁜 쪽), 실제 IBO(DPD 출력 기준), 포화 비율(|u| > A_SAT) 추가
+  (계산은 dvae_curriculum.acpr_db / drive_metrics)
+- 환경변수 EVAL_MODELS='vtae,vtae_nb,vtae_nr,vtae_nb_nr,transformer_conv'로 평가 모델 지정 (ablation)
+  EVAL_TAG='_abl'이면 결과 파일 이름 끝에 붙여 기존 repeat_evm_*.csv를 덮어쓰지 않는다.
+- EXP_PA_MODEL='wh'이면 Wiener–Hammerstein PA로 평가 (dvae_curriculum.polynomial_np가 자동 선택)
+
 [AWGN BER 추가]
 - ber_awgn(): 페이딩 없는 AWGN BER. 페이딩 BER과 다른 난수열(seed 24680)을 써서 기존 Rayleigh/Rician 값은 바뀌지 않는다.
 - AWGN SNR penalty 표 (TARGET_BER_AWGN = 1e-3, 1e-4, 1e-5), .mat에 ber_awgn_* 저장, 반복 학습 통계에 AWGN penalty 추가
@@ -38,6 +45,9 @@ import importlib.util, shutil
 # 설정
 # ============================================================
 MODELS     = ['vtae', 'transformer_conv']   # 평가할 모델 (논문: VT-AE와 일반 Transformer) (같은 잡음·페이딩으로 함께 평가)
+if os.environ.get('EVAL_MODELS'):            # 예: 'vtae,vtae_nb,vtae_nr,vtae_nb_nr,transformer_conv' (ablation)
+    MODELS = [m.strip() for m in os.environ['EVAL_MODELS'].split(',') if m.strip()]
+EVAL_TAG   = os.environ.get('EVAL_TAG', '')  # 결과 파일 이름에 덧붙일 문자열 (예: '_abl')
 #   'vtae'             : 제안 VT-AE (IQ_Conv1D_DVAE_with_LSTM_v7.py)
 #   'transformer'      : 같은 학습 체계(물리 기저, 잔차, DLA, 커리큘럼)의 Transformer — 백본만 다른 절제 비교
 #   'transformer_conv' : 일반적인 Transformer DPD (Transformer_DPD_conventional.py) — 문헌 기준선
@@ -88,7 +98,7 @@ PhysicsBasisLayer = _mod.PhysicsBasisLayer
 polynomial_np     = _mod.polynomial_np
 back_off          = _mod.PA_IBO_DB    # IBO [dB] (포화 기준)
 EXP_TAG           = _mod.exp_tag()
-print(f"실험 설정: {EXP_TAG}, PA {_mod.PA_ORDER}차, A_SAT {_mod.A_SAT:.3f}, 목표 이득 {_mod.G_FIX}")
+print(f"실험 설정: {EXP_TAG}, PA {_mod.PA_MODEL} ({_mod.PA_ORDER}차), A_SAT {_mod.A_SAT:.3f}, 목표 이득 {_mod.G_FIX}, 모델 {MODELS}")
 
 
 # ============================================================
@@ -146,9 +156,9 @@ def evm_pct(rx_sym, tx_sym):
 # ============================================================
 # 모델 정의 (학습 파일과 동일한 구조)
 # ============================================================
-def build_encoder(seq_len, k_orders=(2, 4), q_depth=3):
+def build_encoder(seq_len, k_orders=(2, 4), q_depth=3, use_basis=True):
     inputs = layers.Input(shape=(seq_len, 2))
-    x = PhysicsBasisLayer(k_orders=k_orders, q_depth=q_depth)(inputs)
+    x = PhysicsBasisLayer(k_orders=k_orders, q_depth=q_depth)(inputs) if use_basis else inputs
     x = layers.Conv1D(64,  3, padding="causal", dilation_rate=1, activation="relu")(x)
     x = layers.Conv1D(64,  3, padding="causal", dilation_rate=2, activation="relu")(x)
     x = layers.Conv1D(128, 3, padding="causal", dilation_rate=4, activation="relu")(x)
@@ -223,8 +233,10 @@ def list_checkpoints(model_dir, prefix):
 def build_model(model_type):
     """(가중치 로드용 net, 추론용 함수)"""
     x_dummy = tf.zeros((1, seq_len, 2))
-    if model_type == 'vtae':
-        net = DVAE_Curriculum(build_encoder(seq_len), build_decoder(seq_len), backoff=float(back_off))
+    if model_type in _mod.VTAE_VARIANTS:                      # vtae, vtae_nb, vtae_nr, vtae_nb_nr (ablation)
+        use_basis, use_residual = _mod.VTAE_VARIANTS[model_type]
+        net = DVAE_Curriculum(build_encoder(seq_len, use_basis=use_basis), build_decoder(seq_len),
+                              backoff=float(back_off), use_residual=use_residual)
         net.build((None, seq_len, 2)); _ = net(x_dummy)
         return net, net
     if model_type == 'transformer_conv':                     # 일반 Transformer: core 가중치만 저장됨
@@ -348,6 +360,19 @@ for k, s_ in signals.items():
     gains[k] = np.vdot(tx_sym, rx) / np.vdot(tx_sym, tx_sym)
     print(f"  {k:11s}: EVM {evm_nf[k]:.4f} %, 이득 |g| = {abs(gains[k]):.4f}, 위상 {np.degrees(np.angle(gains[k])):+.2f} deg")
 
+# 스펙트럼·구동 지표: ACPR(심볼 단위 DFT, 인접 채널 = 주 채널과 같은 폭), PA 입력의 실제 IBO·포화 비율·PAPR
+pa_in = {'hpa': IQ_out_r, **{mt: dpd_out[mt] for mt in MODELS}}
+acpr, drive = {}, {}
+print(f"\nACPR과 PA 구동 상태 (공칭 IBO {back_off:g} dB, 원신호 기준 / 포화 비율 = |u| > A_SAT인 샘플 비율)")
+for k, s_ in signals.items():
+    acpr[k] = _mod.acpr_db(s_)
+    txt = f"  {k:11s}: ACPR 아래 {acpr[k][0]:6.2f} dB, 위 {acpr[k][1]:6.2f} dB"
+    if k in pa_in:
+        drive[k] = _mod.drive_metrics(pa_in[k], P_ref, back_off)
+        txt += (f" | 실제 IBO {drive[k]['ibo_act']:5.2f} dB, 포화 비율 {100 * drive[k]['clip']:.3f} %, "
+                f"PA 입력 PAPR {drive[k]['papr']:.2f} dB")
+    print(txt)
+
 
 if not EVAL_SUMMARY:   # 요약 모드에서는 3~5절(EVM-SNR, BER, 결과 저장)을 건너뜀
     # ============================================================
@@ -400,16 +425,19 @@ if not EVAL_SUMMARY:   # 요약 모드에서는 3~5절(EVM-SNR, BER, 결과 저�
     for k in signals:
         out[f'evm_nf_{k}'] = evm_nf[k]
         out[f'evm_awgn_{k}'] = evm_awgn[k]
+        out[f'acpr_{k}'] = np.array(acpr[k])                     # [아래, 위, 나쁜 쪽] dB
+        if k in drive:
+            out[f'ibo_act_{k}'], out[f'clip_{k}'] = drive[k]['ibo_act'], drive[k]['clip']
         for ch in ber:
             out[f'ber_{ch}_{k}'] = ber[ch][k]
-    res_path = os.path.join(MODEL_DIR, f'results_{EXP_TAG}{LOSS_TAG}.mat')
+    res_path = os.path.join(MODEL_DIR, f'results_{EXP_TAG}{LOSS_TAG}{EVAL_TAG}.mat')
     savemat(res_path, out)
     print(f"\n결과 저장: {res_path}")
 
     if SAVE_AMPM:                                                 # am_pm_plot.m 용 (앞부분 100만 샘플)
         n = min(1_000_000, IQ_out_r.size)
         for mt in MODELS:
-            ampm_path = os.path.join(MODEL_DIR, {'vtae': 'dpd_vtae', 'transformer': 'dpd_trans', 'transformer_conv': 'dpd_trans_conv'}[mt] + f'_{EXP_TAG}{LOSS_TAG}.mat')
+            ampm_path = os.path.join(MODEL_DIR, {'vtae': 'dpd_vtae', 'transformer': 'dpd_trans', 'transformer_conv': 'dpd_trans_conv'}.get(mt, f'dpd_{mt}') + f'_{EXP_TAG}{LOSS_TAG}.mat')
             savemat(ampm_path, {'x_ref': IQ_out_r[:n].reshape(-1), 'z': dpd_out[mt][:n].reshape(-1)})
             print(f"AM/AM 그림용 저장: {ampm_path}")
 
@@ -451,7 +479,7 @@ if EVAL_CURVE:
         print(f"  {ep:5d} " + " ".join(f"{row[mt+'_evm']:15.3f} {row[mt+'_pen_rician_1e-2']:15.2f} "
                                        f"{row[f'{mt}_ber_rician_{int(CURVE_SNR[-1])}dB']:15.3e}" for mt in MODELS))
     import pandas as pd
-    curve_path = os.path.join(MODEL_DIR, f'curve_{EXP_TAG}{LOSS_TAG}.csv')
+    curve_path = os.path.join(MODEL_DIR, f'curve_{EXP_TAG}{LOSS_TAG}{EVAL_TAG}.csv')
     df = pd.DataFrame(rows)
     for k in base:
         df[f'{k}_pen_rician_1e-2'] = required_snr(base_ber['rician'][k], CURVE_SNR, 1e-2) - ref
@@ -484,11 +512,16 @@ if EVAL_REPEAT:
                 continue
             ep, path = list(ck.items())[-1]
             nets[mt][0].load_weights(path)
-            sig = polynomial_np(run_dpd(nets[mt][1], IQ_out_r, rms), back_off, ref_power=P_ref)
+            z_ = run_dpd(nets[mt][1], IQ_out_r, rms)
+            sig = polynomial_np(z_, back_off, ref_power=P_ref)
             rx = ofdm_demod(sig, N, Fs, Fd)
             g = np.vdot(tx_sym, rx) / np.vdot(tx_sym, tx_sym)
+            dm_, ac_ = _mod.drive_metrics(z_, P_ref, back_off), _mod.acpr_db(sig)
             row = {'model': mt, 'seed': 'none' if sd is None else sd, 'epoch': ep,
-                   'evm': evm_pct(rx, tx_sym), 'gain': abs(g)}
+                   'evm': evm_pct(rx, tx_sym), 'gain': abs(g),
+                   'acpr': ac_[2], 'acpr_lower': ac_[0], 'acpr_upper': ac_[1],
+                   'ibo_act': dm_['ibo_act'], 'clip': dm_['clip']}
+            del z_
             if REPEAT_BER:                                       # 위 4절과 같은 잡음·페이딩 (seed=54321)
                 b_ = ber_curves({mt: sig}, tx_sym, SNR, {mt: g}, seed=54321)
                 for t in TARGET_BER:
@@ -498,7 +531,8 @@ if EVAL_REPEAT:
                 for t in TARGET_BER_AWGN:
                     row[f'awgn_pen_{t:.0e}'] = required_snr(ba_[mt], SNR, t) - ideal_req_awgn[t]
             rep_rows.append(row)
-            print(f"  [{mt}] seed {row['seed']}: EVM {row['evm']:.4f} %, |g| {row['gain']:.4f}" +
+            print(f"  [{mt}] seed {row['seed']}: EVM {row['evm']:.4f} %, |g| {row['gain']:.4f}, "
+                  f"ACPR {row['acpr']:.2f} dB, 실제 IBO {row['ibo_act']:.2f} dB, 포화 {100 * row['clip']:.3f} %" +
                   ("".join(f", pen({t:.0e}) {row[f'pen_{t:.0e}']:.2f} dB" for t in TARGET_BER) +
                    "".join(f", AWGN pen({t:.0e}) {row[f'awgn_pen_{t:.0e}']:.2f} dB" for t in TARGET_BER_AWGN)
                    if REPEAT_BER else ""))
@@ -507,7 +541,7 @@ if EVAL_REPEAT:
 
     df_rep = pd.DataFrame(rep_rows)
     if len(df_rep):
-        cols = ['evm', 'gain'] + ([f'pen_{t:.0e}' for t in TARGET_BER] + ['ber_rician_18dB'] +
+        cols = ['evm', 'gain', 'acpr', 'ibo_act', 'clip'] + ([f'pen_{t:.0e}' for t in TARGET_BER] + ['ber_rician_18dB'] +
                                   [f'awgn_pen_{t:.0e}' for t in TARGET_BER_AWGN] if REPEAT_BER else [])
         print("\n반복 학습 요약 (평균 ± 표준편차, [95% 신뢰구간], n = 학습 횟수)")
         for mt, grp in df_rep.groupby('model', sort=False):
@@ -528,6 +562,6 @@ if EVAL_REPEAT:
                     t_, p_ = stats.ttest_ind(a_, b_, equal_var=False)
                     print(f"  EVM 차이 vtae - {other}: {a_.mean() - b_.mean():+.4f} %p "
                           f"({100 * (a_.mean() / b_.mean() - 1):+.1f} %), Welch t = {t_:.2f}, p = {p_:.2g}")
-        rep_path = os.path.join(MODEL_DIR, f"repeat_{'evm_' if EVAL_SUMMARY else ''}{_mod.base_tag()}{LOSS_TAG}.csv")
+        rep_path = os.path.join(MODEL_DIR, f"repeat_{'evm_' if EVAL_SUMMARY else ''}{_mod.base_tag()}{LOSS_TAG}{EVAL_TAG}.csv")
         df_rep.to_csv(rep_path, index=False)
         print(f"반복 학습 결과 저장: {rep_path}")

@@ -15,6 +15,9 @@ G_DEFAULT = 1.0;                                  % 기본 목표 이득 (5차 P
 %% ===================== 데이터 =====================
 T = readtable(CSV);
 T = T(T.batch == BATCH, :);
+if ismember('pa_model', T.Properties.VariableNames)   % 메모리 다항식 PA 결과만 (Wiener–Hammerstein 'wh' 제외)
+    T = T(strcmp(T.pa_model, 'mp'), :);
+end
 if ismember('g_target', T.Properties.VariableNames)  % 실험 3(목표 이득 변경) 결과는 제외
     T = T(abs(T.g_target - G_DEFAULT) < 1e-9, :);
 end

@@ -4,6 +4,11 @@ dvae_curriculum.py  — 실험 설정(PA 차수, IBO, 목표 이득, 배치, 데
 - PhysicsBasisLayer (Volterra 기저 층)
 - CurriculumScheduler, DVAE_Curriculum (VT-AE, DLA 학습)
 
+[ablation·PA 모델·평가 지표 추가]
+- EXP_PA_MODEL='wh': Wiener–Hammerstein PA (FIR → Rapp AM/AM + Saleh AM/PM → FIR). 이름 태그 pa5 → wh
+- EXP_USE_BASIS / EXP_USE_RESIDUAL = '0': VT-AE ablation (체크포인트 vtae_nb, vtae_nr, vtae_nb_nr)
+- 평가 지표 함수 acpr_db(), drive_metrics() (실제 IBO, 포화 비율, PAPR), pa_input_scale()
+
 [변경 사항]
 1) 표준 memory polynomial:  y[n] = sum_k sum_q c_kq * x[n-q] * |x[n-q]|^(k-1)
    (이전: 메모리 항에 지연된 '진폭'만 쓰고 현재 샘플의 위상을 곱함)
@@ -41,6 +46,30 @@ from tensorflow.keras import layers, models
 PA_ORDER  = 5       # PA 모델: 5 = Ding et al. 측정 Class-AB PA (5차),
                     #          7, 9 = 고차 항을 가진 합성 PA (메모리 항은 Ding 계수 그대로)
 PA_IBO_DB = 8.0     # IBO [dB] (포화 입력 전력 기준)
+
+# PA 모델 종류 (환경변수 EXP_PA_MODEL로 바꿈)
+#   'mp' : 위 PA_ORDER의 메모리 다항식 PA + 진폭 제한기 (논문 기본)
+#   'wh' : Wiener–Hammerstein PA — FIR(H1) → Rapp AM/AM + Saleh AM/PM (다항식이 아닌 포화 비선형) → FIR(H2)
+#          메모리 다항식 구조와 다른 PA (MP-DPD를 '데이터가 적음 + PA가 다항식과 다름' 조건에서 시험).
+#          입력 정규화(A_SAT = 0.758)와 최대 출력(≈ 0.55)은 Ding 5차 PA와 같게 두어 IBO의 의미를 맞춤
+PA_MODEL = os.environ.get('EXP_PA_MODEL', 'mp').strip().lower()
+if PA_MODEL not in ('mp', 'wh'):
+    raise ValueError(f"EXP_PA_MODEL은 'mp' 또는 'wh': {PA_MODEL}")
+WH_H1 = np.array([0.90, 0.08, 0.02])          # 비선형 앞 필터 (합 1, 최소위상) — 전체 메모리 4샘플
+WH_H2 = np.array([0.92, 0.06, 0.02])          # 비선형 뒤 필터 (합 1, 최소위상)
+WH_RAPP = dict(a0=0.55, p=2.0)                # Rapp AM/AM: A(r) = r / (1 + (r/a0)^(2p))^(1/(2p)), 소신호 이득 1
+WH_AMPM = dict(alpha=4.0033, beta=9.1040)     # Saleh AM/PM: phi(r) = alpha r^2 / (1 + beta r^2) [rad] (0.758에서 약 21도)
+
+# VT-AE ablation (환경변수 EXP_USE_BASIS, EXP_USE_RESIDUAL = '0'이면 끔)
+#   체크포인트 이름: vtae(둘 다 사용), vtae_nb(기저 없음), vtae_nr(잔차 없음), vtae_nb_nr(둘 다 없음)
+VTAE_USE_BASIS    = os.environ.get('EXP_USE_BASIS', '1') != '0'
+VTAE_USE_RESIDUAL = os.environ.get('EXP_USE_RESIDUAL', '1') != '0'
+VTAE_VARIANTS = {'vtae': (True, True), 'vtae_nb': (False, True), 'vtae_nr': (True, False), 'vtae_nb_nr': (False, False)}
+
+def vtae_variant_name(use_basis=None, use_residual=None):
+    ub = VTAE_USE_BASIS if use_basis is None else use_basis
+    ur = VTAE_USE_RESIDUAL if use_residual is None else use_residual
+    return 'vtae' + ('' if ub else '_nb') + ('' if ur else '_nr')
 
 # DLA 목표 이득 G: loss = mean|G·x − PA(z)|^2
 #   7·9차 PA는 포화 전부터 압축이 커서 이득 1을 목표로 하면 학습이 실패한다(DPD가 HPA보다 나빠짐).
@@ -92,8 +121,9 @@ def seed_suffix():
     return '' if EXP_SEED is None else f'_s{EXP_SEED}'
 
 def core_tag():
-    """PA·배치·데이터 비율·커리큘럼 (목표 이득과 seed 제외)"""
-    return (f"pa{PA_ORDER}_ibo{PA_IBO_DB:g}_b{EXP_BATCH_SIZE}_f{EXP_DATA_FRACTION:g}_"
+    """PA·배치·데이터 비율·커리큘럼 (목표 이득과 seed 제외). Wiener–Hammerstein PA는 'wh'"""
+    pa = f"pa{PA_ORDER}" if PA_MODEL == 'mp' else 'wh'
+    return (f"{pa}_ibo{PA_IBO_DB:g}_b{EXP_BATCH_SIZE}_f{EXP_DATA_FRACTION:g}_"
             f"{'cur' if EXP_USE_CURRICULUM else 'nocur'}")
 
 def g_suffix():
@@ -118,7 +148,12 @@ EXP_CONV_ILA_ITERS  = 4          # ILA 반복 횟수 (전체 epoch를 나눠 씀
 
 def ckpt_prefix(model_type):
     """체크포인트 파일 접두어 — 설정이 다르면 이름이 달라져 서로 섞이지 않는다"""
-    base = {'vtae': 'vtae', 'transformer': 'transformer', 'transformer_conv': 'transformer_conv'}[model_type]
+    if model_type == 'vtae':                      # 학습: ablation 설정(EXP_USE_BASIS/RESIDUAL)에 따라 이름이 정해짐
+        base = vtae_variant_name()
+    elif model_type in VTAE_VARIANTS or model_type in ('transformer', 'transformer_conv'):
+        base = model_type                         # 평가: 'vtae_nb' 등 이름을 직접 지정
+    else:
+        raise KeyError(model_type)
     tag = core_tag()
     if model_type == 'transformer_conv':          # 커리큘럼을 쓰지 않으므로 학습 방식·입력으로 구분
         tag = tag.rsplit('_', 1)[0] + f"_{EXP_CONV_TRAIN_MODE}_{EXP_CONV_INPUT}"
@@ -189,12 +224,13 @@ def _saturation_amplitude(c_vals):
     return float(a[np.argmax(g <= 0)]) if np.any(g <= 0) else float(a[np.argmin(g)])
 
 A_SAT = _saturation_amplitude(ALL_C_VALS)
+# PA_MODEL = 'wh'도 같은 A_SAT(입력 정규화)를 쓴다
 
 
 # -----------------------------------------------------------------------
 # numpy 버전 HPA (데이터 생성, 평가에서 사용)
 # -----------------------------------------------------------------------
-def polynomial_np(x, backoff, ref_power=None, memory_depth=2):
+def _mp_np(x, backoff, ref_power=None, memory_depth=2):
     """
     x            : 복소 기저대역 신호 (물리적 시간 순서), 임의 shape
     backoff      : IBO [dB] — 평균 입력 전력이 포화 입력 전력보다 backoff dB 낮음
@@ -222,7 +258,7 @@ def polynomial_np(x, backoff, ref_power=None, memory_depth=2):
 # -----------------------------------------------------------------------
 # TensorFlow 버전 HPA (DLA 학습에서 사용, 실수 연산만 사용해 기울기 안정)
 # -----------------------------------------------------------------------
-def polynomial_tf(p_in_2ch, backoff=PA_IBO_DB, snr_db=-1.0, memory_depth=2, ref_power=1.0):
+def _mp_tf(p_in_2ch, backoff=PA_IBO_DB, snr_db=-1.0, memory_depth=2, ref_power=1.0):
     """
     p_in_2ch  : (batch, seq_len, 2) — [I, Q]
     ref_power : PA 기준 전력. 학습 데이터는 원신호 RMS로 정규화되어 평균 전력이 1이므로 기본값 1.0
@@ -265,6 +301,111 @@ def polynomial_tf(p_in_2ch, backoff=PA_IBO_DB, snr_db=-1.0, memory_depth=2, ref_
         hpa_imag    += tf.random.normal(tf.shape(hpa_imag), stddev=noise_std)
 
     return tf.stack([hpa_real, hpa_imag], axis=-1)
+
+
+# -----------------------------------------------------------------------
+# Wiener–Hammerstein PA (PA_MODEL = 'wh'): FIR(H1) → Saleh AM/AM·AM/PM → FIR(H2)
+#   입력 정규화·IBO 정의는 메모리 다항식 PA와 같다 (u = x/s, s = sqrt(P_ref·10^(IBO/10))/A_SAT).
+#   Rapp 비선형이 스스로 포화하므로(최대 출력 a0) 진폭 제한기는 쓰지 않는다.
+# -----------------------------------------------------------------------
+def _fir_np(u, h):
+    y = np.zeros_like(u)
+    for q, hq in enumerate(h):
+        y += hq * (u if q == 0 else np.concatenate([np.zeros(q, dtype=u.dtype), u[:-q]]))
+    return y
+
+def _wh_nl_np(u):
+    r2 = np.abs(u) ** 2
+    p = WH_RAPP['p']
+    amp_over_r = (1.0 + (r2 / WH_RAPP['a0'] ** 2) ** p) ** (-1.0 / (2.0 * p))   # A(r)/r
+    phi = WH_AMPM['alpha'] * r2 / (1.0 + WH_AMPM['beta'] * r2)
+    return u * amp_over_r * np.exp(1j * phi)
+
+def _wh_np(x, backoff, ref_power=None, memory_depth=None):
+    shape = x.shape
+    u = np.asarray(x, dtype=complex).reshape(-1)
+    if ref_power is None:
+        ref_power = np.mean(np.abs(u) ** 2)
+    s = np.sqrt(ref_power * 10 ** (backoff / 10)) / A_SAT
+    y = _fir_np(_wh_nl_np(_fir_np(u / s, WH_H1)), WH_H2)
+    return (y * s).reshape(shape)
+
+def _fir_tf(I, Q, h):
+    yr, yi = tf.zeros_like(I), tf.zeros_like(Q)
+    for q, hq in enumerate(h):
+        Id = I if q == 0 else tf.pad(I[:, :-q], [[0, 0], [q, 0]])
+        Qd = Q if q == 0 else tf.pad(Q[:, :-q], [[0, 0], [q, 0]])
+        yr, yi = yr + float(hq) * Id, yi + float(hq) * Qd
+    return yr, yi
+
+def _wh_tf(p_in_2ch, backoff=PA_IBO_DB, snr_db=-1.0, memory_depth=None, ref_power=1.0):
+    s = float(np.sqrt(ref_power * 10.0 ** (backoff / 10.0)) / A_SAT)
+    I, Q = _fir_tf(p_in_2ch[..., 0] / s, p_in_2ch[..., 1] / s, WH_H1)
+    r2 = I ** 2 + Q ** 2
+    p = WH_RAPP['p']
+    amp_over_r = tf.pow(1.0 + tf.pow(r2 / WH_RAPP['a0'] ** 2, p), -1.0 / (2.0 * p))   # A(r)/r (r = 0에서도 안정)
+    phi = WH_AMPM['alpha'] * r2 / (1.0 + WH_AMPM['beta'] * r2)
+    c, sn = tf.cos(phi), tf.sin(phi)
+    I2 = amp_over_r * (I * c - Q * sn)
+    Q2 = amp_over_r * (I * sn + Q * c)
+    yr, yi = _fir_tf(I2, Q2, WH_H2)
+    hpa_real, hpa_imag = yr * s, yi * s
+    if snr_db >= 0.0:
+        signal_power = tf.reduce_mean(hpa_real ** 2 + hpa_imag ** 2)
+        noise_std    = tf.sqrt(signal_power / (10.0 ** (snr_db / 10.0)) / 2.0)
+        hpa_real    += tf.random.normal(tf.shape(hpa_real), stddev=noise_std)
+        hpa_imag    += tf.random.normal(tf.shape(hpa_imag), stddev=noise_std)
+    return tf.stack([hpa_real, hpa_imag], axis=-1)
+
+
+# -----------------------------------------------------------------------
+# 평가 지표 (평가 파일 memory_hpa_autoencoder_v2.py와 mp_dpd.py가 같이 쓴다)
+# -----------------------------------------------------------------------
+def pa_input_scale(ref_power, backoff=PA_IBO_DB):
+    """PA 입력 정규화 계수 s: PA는 u = z/s를 받는다 (IBO는 원신호 기준 전력 ref_power에 대해 정의)"""
+    return float(np.sqrt(ref_power * 10 ** (backoff / 10)) / A_SAT)
+
+def drive_metrics(z, ref_power, backoff=PA_IBO_DB):
+    """PA 입력(DPD 출력) z의 실제 구동 상태
+       ibo_act : 실제 입력 백오프 10log10(A_SAT^2 / E|u|^2) [dB] (DPD가 평균 전력을 키우면 공칭 IBO보다 작아짐)
+       clip    : |u| > A_SAT인 샘플 비율 (MP PA에서는 진폭 제한기에 잘리는 샘플)
+       papr    : PA 입력의 PAPR [dB]"""
+    u2 = np.abs(np.asarray(z).reshape(-1) / pa_input_scale(ref_power, backoff)) ** 2
+    m = float(np.mean(u2))
+    return {'ibo_act': 10 * np.log10(A_SAT ** 2 / m), 'clip': float(np.mean(u2 > A_SAT ** 2)),
+            'papr': 10 * np.log10(float(np.max(u2)) / m)}
+
+def acpr_db(y, nfft=256, n_used=64):
+    """ACPR [dB]: OFDM 심볼 단위 DFT(복조와 같은 구간)로 구한 전력 스펙트럼에서
+       인접 채널(주 채널과 같은 폭, 바로 위·아래) 전력 / 주 채널 전력.
+       주 채널: bin -32..31, 위 인접: 32..95, 아래 인접: -96..-33 (4배 오버샘플링, 64 부반송파).
+       심볼 단위 DFT라 이상적 신호의 대역 외 전력은 0 → PA·DPD가 만든 스펙트럼 재성장만 잰다.
+       반환: (아래, 위, 나쁜 쪽) [dB]"""
+    y = np.asarray(y).reshape(-1)
+    nblk = y.size // nfft
+    P = np.zeros(nfft)
+    for i in range(0, nblk, 4096):                       # 메모리 절약을 위해 나눠서 누적
+        blk = y[i * nfft:min(nblk, i + 4096) * nfft].reshape(-1, nfft)
+        P += np.sum(np.abs(np.fft.fft(blk, axis=1)) ** 2, axis=0)
+    h = n_used // 2
+    main  = P[:h].sum() + P[nfft - h:].sum()
+    upper = P[h:h + n_used].sum()
+    lower = P[nfft - h - n_used:nfft - h].sum()
+    with np.errstate(divide='ignore'):                   # 이상적 신호는 -inf dB
+        lo, up = 10 * np.log10(lower / main), 10 * np.log10(upper / main)
+    return lo, up, max(lo, up)
+
+
+# PA 선택 (학습·평가 파일은 이 두 함수만 부른다)
+def polynomial_np(x, backoff, ref_power=None, memory_depth=2):
+    if PA_MODEL == 'wh':
+        return _wh_np(x, backoff, ref_power=ref_power)
+    return _mp_np(x, backoff, ref_power=ref_power, memory_depth=memory_depth)
+
+def polynomial_tf(p_in_2ch, backoff=PA_IBO_DB, snr_db=-1.0, memory_depth=2, ref_power=1.0):
+    if PA_MODEL == 'wh':
+        return _wh_tf(p_in_2ch, backoff=backoff, snr_db=snr_db, ref_power=ref_power)
+    return _mp_tf(p_in_2ch, backoff=backoff, snr_db=snr_db, memory_depth=memory_depth, ref_power=ref_power)
 
 
 # -----------------------------------------------------------------------
@@ -383,8 +524,10 @@ class DVAE_Curriculum(models.Model):
 
     def __init__(self, encoder, decoder, backoff=PA_IBO_DB,
                  memory_depth=0, snr_db=-1.0, ref_power=1.0,
-                 loss_mode='fixed', g_target=0.975, gain_penalty=100.0, **kwargs):
+                 loss_mode='fixed', g_target=0.975, gain_penalty=100.0, use_residual=None, **kwargs):
         super().__init__(**kwargs)
+        # use_residual: None이면 VTAE_USE_RESIDUAL(환경변수 EXP_USE_RESIDUAL)을 따름. False면 z = Δ (ablation)
+        self.use_residual  = VTAE_USE_RESIDUAL if use_residual is None else bool(use_residual)
         if loss_mode not in LOSS_MODES:
             raise ValueError(f"loss_mode는 {LOSS_MODES} 중 하나: {loss_mode}")
         self.loss_mode     = loss_mode
@@ -421,6 +564,7 @@ class DVAE_Curriculum(models.Model):
             "loss_mode":      self.loss_mode,
             "g_target":          self.g_target,
             "gain_penalty":   self.gain_penalty,
+            "use_residual":   self.use_residual,
         })
         return config
 
@@ -456,7 +600,7 @@ class DVAE_Curriculum(models.Model):
     def call(self, inputs, training=False):
         z          = self.encoder(inputs, training=training)
         correction = self.decoder(z, training=training)
-        return inputs + correction                       # 전치왜곡 출력 (residual)
+        return inputs + correction if self.use_residual else correction   # 전치왜곡 출력 (잔차 / ablation)
 
     def _hpa(self, predistorted):
         return polynomial_tf(predistorted, backoff=self.backoff, snr_db=self._snr_db,
