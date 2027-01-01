@@ -8,10 +8,13 @@ function weblab_dpd(mode, level)
 %      학습에 쓰지 않은 시험 신호에 적용한 파형을 waves 폴더에 만든다.
 %   3) weblab_dpd('test')   그 파형을 PA에 보내 EVM, ACPR, NMSE를 잰다.
 %                           결과: weblab_dpd_data/dpd_results.csv
+%   4) weblab_dpd('extra')  추가 비교: 은닉층 4개, 31샘플 창의 MLP를 TCN, 기존 MLP와 같은 회차에서 다시 잰다.
+%                           먼저 Colab에서 weblab_dpd_extra_train.py를 실행하고 extra_waves.zip을 이 폴더에 푼다.
+%                           결과: weblab_dpd_data/extra 폴더. 3)의 결과는 바꾸지 않는다.
 % 모든 단계는 중단되면 같은 명령으로 이어서 할 수 있다.
 %
 % 출력 전력: weblab_dpd('ilc') 또는 weblab_dpd('ilc', 1)은 24.8 dBm (weblab_dpd_data 폴더),
-%            weblab_dpd('ilc', 2)는 26.2 dBm (weblab_dpd_data2 폴더). 'test'도 같다.
+%            weblab_dpd('ilc', 2)는 26.2 dBm (weblab_dpd_data2 폴더). 'test', 'extra'도 같다.
 %
 % 모든 DPD의 구조: 입력 -> [DPD 모델] -> s -> 공통 선형 등화기(FIR) -> 크기 제한 -> PA
 %   등화기는 PA의 선형 응답(200 MHz 안에서 약 8 dB 기울기)을 보상하며 모든 DPD가 똑같이 쓴다.
@@ -62,7 +65,8 @@ fprintf('LMBA 설정: Delay %g, Phase %g, DPhase %g\n', C.DELAY, C.PHASE, C.DPHA
 switch lower(mode)
     case 'ilc',  run_ilc(TX0, PARAM, C, out, S);
     case 'test', run_test(PARAM, C, out);
-    otherwise,   error('mode는 ''ilc'' 또는 ''test''입니다.');
+    case 'extra', run_extra(PARAM, C, out, level);
+    otherwise,   error('mode는 ''ilc'', ''test'', ''extra'' 중 하나입니다.');
 end
 end
 
@@ -265,6 +269,132 @@ for i = 1:size(rows, 1), fprintf(fid, '%s,%d,%.5f,%.5f,%.4f,%.4f,%.4f,%.3f,%.2f,
 fclose(fid);
 if size(rows, 1) < size(jobs, 1), fprintf('일부 측정이 빠졌습니다. 같은 명령을 다시 실행하세요.\n'); end
 fprintf('\n저장: %s\n', fullfile(out, 'dpd_results.csv'));
+end
+
+% =====================================================================
+function run_extra(PARAM, C, out, level)
+ROUNDS = 5;  MAX_GAP = 25;                    % 회차 수. 한 묶음의 측정이 이 시간(분) 안에 모두 끝나야 한다
+R = load(fullfile(out, 'train.mat')); T = load(fullfile(out, 'testsig.mat'));
+yd = R.target_rms * unit(T.TX1.uBB(:));
+G = {{'mlp16_10k', 'mlp30d4_10k', 'tcn30_10k'}};              % 서로 비교할 묶음
+if level == 2, G{2} = {'mlp16_3k', 'tcn30_3k'}; end
+W = struct(); miss = {};
+for g = 1:numel(G)
+    for r = 1:ROUNDS
+        for i = 1:numel(G{g})
+            n = sprintf('%s_s%d', G{g}{i}, r); f = fullfile(out, 'waves', ['w_' n '.mat']);
+            if exist(f, 'file'), W.(n) = f; else, miss{end+1} = n; end %#ok<AGROW>
+        end
+    end
+end
+if ~isempty(miss)
+    error('%s 폴더에 다음 파형이 없습니다. extra_waves.zip을 이 폴더에 풀어 주세요.\n  %s', fullfile(out, 'waves'), strjoin(miss, ', '));
+end
+dst = fullfile(out, 'extra');
+if ~exist(dst, 'dir'), mkdir(dst); end
+
+% ---- 1) 지난 측정 뒤 달라진 선형 응답을 공통 등화기에 한 번 반영한다 (모든 DPD에 똑같이 적용)
+f = fullfile(dst, 'equalizer.mat'); E = struct('h0', double(R.h(:)), 'err', []);
+if exist(f, 'file'), E = load(f); end
+yt = R.target_rms * unit(double(R.u(:))); s = double(R.s(:));
+while numel(E.err) < 2
+    k = numel(E.err) + 1;
+    if k == 1, h = E.h0; else, h = E.h1; end
+    fprintf('[준비 %d/2] ILC 입력으로 등화기 확인 중...\n', k);
+    [y, ~] = send_or_stop(to_pa(s, h, C), PARAM, C);
+    [e, c] = inband(match(y, yt), yt, C);
+    if k == 1, E.h1 = correct(E.h0, c); end
+    E.err(k) = e; save_atomic(f, E);
+    pause(C.PAUSE);
+end
+h = E.h0; k = 1;
+if E.err(2) < E.err(1), h = E.h1; k = 2; end
+fprintf('ILC 입력의 대역 내 오차: 기존 등화기 %.2f dB, 갱신 %.2f dB -> %s 등화기 사용\n', E.err, ifelse(k));
+
+% ---- 2) 회차마다 같은 묶음을 이어서 측정한다. 순서는 회차마다 바꾼다
+total = ROUNDS * numel([G{:}]); fails = 0; cnt = 0; rows = {};
+for r = 1:ROUNDS
+    for g = 1:numel(G)
+        n = numel(G{g}); ord = mod((0:n-1) + r - 1, n) + 1;
+        done = false;
+        while ~done
+            D = cell(1, n); t = nan(1, n);
+            for i = 1:n
+                f = fullfile(dst, sprintf('x_%s_s%d.mat', G{g}{i}, r));
+                if exist(f, 'file'), D{i} = load(f); t(i) = D{i}.time; end
+            end
+            ok = ~isnan(t);
+            if all(ok) && (max(t) - min(t)) * 1440 <= MAX_GAP, break, end
+            if any(ok) && (now - min(t(ok))) * 1440 > MAX_GAP - 4      %#ok<TNOW1>
+                fprintf('     %d회차 묶음의 측정 간격이 길어져 이 묶음을 처음부터 다시 잽니다.\n', r);
+                ok(:) = false;
+            end
+            i = ord(find(~ok(ord), 1));
+            m = G{g}{i}; name = sprintf('%s_s%d', m, r);
+            if ~any(ok)                       % 묶음을 새로 시작할 때는 남은 파일을 지운다
+                for j = 1:n
+                    f = fullfile(dst, sprintf('x_%s_s%d.mat', G{g}{j}, r)); if exist(f, 'file'), delete(f); end
+                end
+            end
+            fprintf('[%d회차, 완료 %d/%d] %s 측정 중...\n', r, cnt + sum(ok), total, name);
+            S = load(W.(name)); s = double(S.s(:));
+            if numel(s) ~= numel(yd), error('%s의 길이가 시험 신호와 다릅니다.', name); end
+            [z, nc] = to_pa(s, h, C);
+            try
+                [y, RX] = send(z, PARAM, C); fails = 0;
+                save_atomic(fullfile(dst, ['x_' name '.mat']), struct('y', single(y), 'RX', RX, 'clip', nc, 'time', now, 'order', find(ord == i))); %#ok<TNOW1>
+            catch err
+                fails = fails + 1; fprintf(2, '      실패: %s\n', explain(err));
+                if fails >= 3, error('세 번 연속 실패해 멈춥니다. 같은 명령을 다시 실행하면 이어서 합니다.'); end
+            end
+            pause(C.PAUSE);
+        end
+        for i = 1:n
+            M = D{i}; q = metrics(double(M.y(:)), yd, T, C); [q.pout, q.eff] = power_of(M.RX);
+            fprintf('  %d회차 %-12s EVM %.3f %% (최악 채널 %.3f), ACPR %.2f dB, NMSE %.2f dB, %.2f dBm\n', r, G{g}{i}, q.evm, q.evm_worst, q.acpr, q.nmse, q.pout);
+            rows(end+1,:) = {G{g}{i}, r, M.order, datestr(M.time, 'yyyy-mm-dd HH:MM:SS'), q.evm, q.evm_worst, q.acpr, q.nmse, q.nmse_in, q.pout, q.eff, q.gain_dB, M.clip}; %#ok<AGROW,DATST>
+        end
+        cnt = cnt + n;
+        write_extra(fullfile(dst, 'extra_results.csv'), rows);
+    end
+end
+
+% ---- 3) 회차별 차이 (양수면 TCN이 좋음)
+fprintf('\n같은 회차에서 TCN과의 차이 (평균, 괄호 안은 TCN이 좋은 회차 수)\n');
+for g = 1:numel(G)
+    for i = 1:numel(G{g}) - 1
+        v = @(m, k) cell2mat(rows(strcmp(rows(:,1), m), k));
+        a = v(G{g}{i}, 5) - v(G{g}{end}, 5); b = v(G{g}{i}, 7) - v(G{g}{end}, 7);
+        fprintf('  %-12s - %-10s EVM %+.3f %%p (%d/%d), ACPR %+.2f dB (%d/%d)\n', G{g}{i}, G{g}{end}, mean(a), sum(a > 0), numel(a), mean(b), sum(b > 0), numel(b));
+    end
+end
+fprintf('\n완료: %s\n', fullfile(dst, 'extra_results.csv'));
+end
+
+function t = ifelse(k)
+t = {'기존', '갱신한'}; t = t{k};
+end
+
+function write_extra(f, rows)
+fid = fopen(f, 'w');
+fprintf(fid, 'model,round,order,time,evm_percent,evm_worst_percent,acpr_dB,nmse_dB,nmse_in_dB,pout_dBm,eff_percent,gain_error_dB,clipped\n');
+for i = 1:size(rows, 1), fprintf(fid, '%s,%d,%d,%s,%.5f,%.5f,%.4f,%.4f,%.4f,%.3f,%.2f,%.4f,%d\n', rows{i,:}); end
+fclose(fid);
+end
+
+function [e, r] = inband(y, yd, C)
+% 대역 내 오차(dB)와, 출력에 남은 선형 응답 r(f) (5 MHz 간격 추정, 대역 밖에서는 1로 돌아간다)
+N = numel(yd); fr = freqs(N, C.FS); X = fft(yd); Y = fft(y); in = abs(fr) < 105e6;
+e = 10*log10(sum(abs(Y(in) - X(in)).^2) / sum(abs(X(in)).^2));
+fc = (-100:5:100).' * 1e6; H = zeros(size(fc));
+for i = 1:numel(fc), k = abs(fr - fc(i)) < 4e6; H(i) = (X(k)'*Y(k)) / (X(k)'*X(k)); end
+r = interp1([-491.52e6; -150e6; fc; 150e6; 491.52e6], [1; 1; H; 1; 1], fr, 'linear', 1);
+end
+
+function h = correct(h, r)
+% 등화기를 r로 나눈다
+N = numel(r); T = (numel(h) - 1)/2; k = mod((-T:T).', N) + 1;
+c = zeros(N, 1); c(k) = h; c = ifft(fft(c) ./ r); h = c(k);
 end
 
 function q = metrics(y, yd, T, C)

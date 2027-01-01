@@ -35,12 +35,21 @@ GaN PA of T.I.M.E. WebLAB4all (UPC), 1.5 GHz, five 40-MHz OFDM carriers with 16-
 - MACs include the MP and exclude the common equalizer.
 - All results are from one PA and one signal type.
 
+A second session compared the TCN with a deeper MLP (4 hidden layers, 31-sample window) at about 10,000 MACs, with an updated common equalizer (mean of 5 rounds):
+
+| Correction of the MP-DPD | EVM (%) at 24.8 dBm | ACPR (dB) at 24.8 dBm | EVM (%) at 26.2 dBm | ACPR (dB) at 26.2 dBm |
+|---|---:|---:|---:|---:|
+| MLP, 2 layers, 17 samples | 1.26 | -41.5 | 1.34 | -40.1 |
+| MLP, 4 layers, 31 samples | 1.23 | -41.6 | 1.31 | -40.1 |
+| **TCN, 4 layers, 31 samples** | **1.16** | **-42.3** | **1.24** | **-41.0** |
+
 ## Files
 
 ```
 MP-DPD+TCN/
 ├── weblab_pa_model.py         PA modeling: GMP, MLP, and TCN at equal MACs
 ├── weblab_dpd_train.py        DPD training for the measured PA
+├── weblab_dpd_extra_train.py  Training for the extra comparison with a deeper MLP
 ├── plot_figs.m                Modeling error and output spectrum figures
 ├── dpd_hard_pa.py             Simulated PAs, first version
 ├── dpd_hard_pa_lim.py         Simulated PAs with a common amplitude limit
@@ -98,6 +107,15 @@ os.environ['DPD_SEEDS'] = '1,2,3,4,5'    # '1,2,3' for 26.2 dBm
 ```matlab
 weblab_dpd('test')           % 24.8 dBm -> weblab_dpd_data/dpd_results.csv
 weblab_dpd('test', 2)        % 26.2 dBm -> weblab_dpd_data2/dpd_results.csv
+```
+
+**Optional: compare with a deeper MLP** (4 hidden layers, 31-sample window)
+
+Run `weblab_dpd_extra_train.py` on Colab, extract `extra_waves.zip` into `TIME Remote User/`, and measure all networks in the same rounds:
+
+```matlab
+weblab_dpd('extra')          % 24.8 dBm -> weblab_dpd_data/extra/extra_results.csv
+weblab_dpd('extra', 2)       % 26.2 dBm -> weblab_dpd_data2/extra/extra_results.csv
 ```
 
 **6. Plot the figures** (MATLAB, in `MP-DPD+TCN/`, after copying `weblab_model_summary.csv` from step 2 to this folder)
